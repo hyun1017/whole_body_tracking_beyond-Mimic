@@ -244,6 +244,11 @@ class MotionCommand(CommandTerm):
         if len(env_ids) == 0:
             return
         self._adaptive_sampling(env_ids)
+        if self.cfg.enable_psi:
+            hold_lo, hold_hi = self.cfg.psi_hold_frame_range
+            hold_mask = (self.time_steps[env_ids] >= hold_lo) & (self.time_steps[env_ids] <= hold_hi)
+            psi_env_ids = env_ids[hold_mask]
+            n_psi = len(psi_env_ids)
 
         root_pos = self.body_pos_w[:, 0].clone()
         root_ori = self.body_quat_w[:, 0].clone()
@@ -261,11 +266,18 @@ class MotionCommand(CommandTerm):
         rand_samples = sample_uniform(ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=self.device)
         root_lin_vel[env_ids] += rand_samples[:, :3]
         root_ang_vel[env_ids] += rand_samples[:, 3:]
+        if self.cfg.enable_psi and n_psi > 0:
+            lin_vel_std = torch.tensor(self.cfg.psi_root_lin_vel_std, device=self.device)
+            ang_vel_std = torch.tensor(self.cfg.psi_root_ang_vel_std, device=self.device)
+            root_lin_vel[psi_env_ids] += torch.randn(n_psi, 3, device=self.device) * lin_vel_std
+            root_ang_vel[psi_env_ids] += torch.randn(n_psi, 3, device=self.device) * ang_vel_std
 
         joint_pos = self.joint_pos.clone()
         joint_vel = self.joint_vel.clone()
 
         joint_pos += sample_uniform(*self.cfg.joint_position_range, joint_pos.shape, joint_pos.device)
+        if self.cfg.enable_psi and n_psi > 0:
+            joint_vel[psi_env_ids] += torch.randn(n_psi, joint_vel.shape[-1], device=self.device) * self.cfg.psi_joint_vel_std
         soft_joint_pos_limits = self.robot.data.soft_joint_pos_limits[env_ids]
         joint_pos[env_ids] = torch.clip(
             joint_pos[env_ids], soft_joint_pos_limits[:, :, 0], soft_joint_pos_limits[:, :, 1]
@@ -369,6 +381,12 @@ class MotionCommandCfg(CommandTermCfg):
     adaptive_lambda: float = 0.8
     adaptive_uniform_ratio: float = 0.1
     adaptive_alpha: float = 0.001
+    enable_psi: bool = False
+    # PSI (HIL Sec. 6.2): extra Gaussian noise for resets landing in the hold region of the motion
+    psi_hold_frame_range: tuple[int, int] = (425, 574)
+    psi_joint_vel_std: float = 1.0
+    psi_root_lin_vel_std: tuple[float, float, float] = (0.5, 0.5, 0.2)
+    psi_root_ang_vel_std: tuple[float, float, float] = (0.52, 0.52, 0.78)
 
     anchor_visualizer_cfg: VisualizationMarkersCfg = FRAME_MARKER_CFG.replace(prim_path="/Visuals/Command/pose")
     anchor_visualizer_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
